@@ -82,3 +82,29 @@ body {
 .fly-in-left  { animation: flyInLeft  0.5s cubic-bezier(.22,.68,0,1.2) forwards; }
 .fly-in-right { animation: flyInRight 0.5s cubic-bezier(.22,.68,0,1.2) forwards; }
 .fly-in-up    { animation: flyInUp    0.5s cubic-bezier(.22,.68,0,1.2) forwards; }
+
+/* Item 9: Print styles */
+@media print {
+  body {
+    background: white !important;
+    color: black !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .print-card {
+    border: 1px solid #111 !important;
+    box-shadow: none !important;
+    page-break-inside: avoid;
+    background: white !important;
+  }
+}
+
+@media screen {
+  .print-only {
+    display: none !important;
+  }
+}

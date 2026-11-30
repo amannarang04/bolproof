@@ -1,13 +1,14 @@
 'use client';
 
-import { useState, useRef } from 'react';
-import { motion } from 'framer-motion';
-import type { Commitment, Payment } from '@/lib/db';
+import { useState, useRef, useEffect, useCallback } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+import type { Commitment, Payment, DiscrepancyComparison } from '@/lib/db';
+import { parseNegotiationOffers } from '@/lib/parser';
 
 interface CommitmentCardProps {
   commitment: Commitment;
   onRefresh: () => void | Promise<void>;
-  lang: 'hi-IN' | 'en-IN';
+  lang: string;
 }
 
 export default function CommitmentCard({ commitment, onRefresh, lang }: CommitmentCardProps) {
@@ -22,26 +23,63 @@ export default function CommitmentCard({ commitment, onRefresh, lang }: Commitme
   const [copied, setCopied] = useState(false);
   const paymentRequestKeyRef = useRef<string | null>(null);
 
+  // Discrepancy state (Item 1)
+  const [discrepancy, setDiscrepancy] = useState<DiscrepancyComparison | null>(null);
+  const [resolvingWorkerAction, setResolvingWorkerAction] = useState(false);
+  const [workerActionMsg, setWorkerActionMsg] = useState<string | null>(null);
+
   const c = commitment;
   const pct = c.earned > 0 ? Math.min(100, (c.amount_received / c.earned) * 100) : 0;
   const isSettled = c.outstanding <= 0;
+  const isAwaitingWorker = c.status === 'Corrected - awaiting worker';
+
+  // Parse negotiation offers from raw_text or events (Item 2)
+  const negotiationOffers = parseNegotiationOffers(c.raw_text).offers;
+
+  const loadDiscrepancyAndPayments = useCallback(async () => {
+    try {
+      const response = await fetch(`/api/commitments/${c.id}/action`);
+      if (response.ok) {
+        const data = await response.json();
+        if (data.discrepancy?.hasDiscrepancy) {
+          setDiscrepancy(data.discrepancy);
+        }
+        if (data.payments) {
+          setPayments(data.payments);
+          setPaymentsLoaded(true);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, [c.id]);
+
+  useEffect(() => {
+    if (isAwaitingWorker) {
+      loadDiscrepancyAndPayments();
+    }
+  }, [isAwaitingWorker, loadDiscrepancyAndPayments]);
 
   const toggleExpanded = async () => {
-    const shouldLoadPayments = !expanded && !paymentsLoaded;
+    const shouldLoad = !expanded && (!paymentsLoaded || isAwaitingWorker);
     setExpanded((value) => !value);
-    if (!shouldLoadPayments) return;
+    if (!shouldLoad) return;
     setPaymentError(null);
     try {
-      const response = await fetch(`/api/commitments/${c.id}/payments`);
-      if (!response.ok) throw new Error('Payment history could not be loaded.');
-      const data: { payments: Payment[] } = await response.json();
-      setPayments(data.payments);
-      setPaymentsLoaded(true);
+      await loadDiscrepancyAndPayments();
+      if (!paymentsLoaded) {
+        const response = await fetch(`/api/commitments/${c.id}/payments`);
+        if (response.ok) {
+          const data: { payments: Payment[] } = await response.json();
+          setPayments(data.payments);
+          setPaymentsLoaded(true);
+        }
+      }
     } catch {
       setPaymentError(
         lang === 'hi-IN'
-          ? 'Payment itihas load nahi ho paya.'
-          : 'Payment history could not be loaded.'
+          ? 'Itihas load nahi ho paya.'
+          : 'History could not be loaded.'
       );
     }
   };
@@ -100,6 +138,31 @@ export default function CommitmentCard({ commitment, onRefresh, lang }: Commitme
     }
   };
 
+  // Item 1: Worker accept or dispute employer correction
+  const handleWorkerResolution = async (action: 'worker_accept_correction' | 'worker_dispute_correction') => {
+    setResolvingWorkerAction(true);
+    setWorkerActionMsg(null);
+    try {
+      const res = await fetch(`/api/commitments/${c.id}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      if (!res.ok) throw new Error('Action failed');
+      setWorkerActionMsg(
+        action === 'worker_accept_correction'
+          ? '✓ Malik ka sudhaar swikaar kar liya gaya (Accepted).'
+          : '⚠️ Asahmati jaari rakhi gayi hai (Disputed).'
+      );
+      await onRefresh();
+      await loadDiscrepancyAndPayments();
+    } catch {
+      setWorkerActionMsg('Action could not be saved. Try again.');
+    } finally {
+      setResolvingWorkerAction(false);
+    }
+  };
+
   const getShareLink = () => {
     if (typeof window === 'undefined') return `/a/${c.id}`;
     return `${window.location.origin}/a/${c.id}`;
@@ -113,7 +176,6 @@ export default function CommitmentCard({ commitment, onRefresh, lang }: Commitme
       setCopied(true);
       setTimeout(() => setCopied(false), 2500);
     } catch {
-      // Fallback
       prompt(lang === 'hi-IN' ? 'Link copy karein:' : 'Copy share link:', link);
     }
   };
@@ -131,18 +193,24 @@ export default function CommitmentCard({ commitment, onRefresh, lang }: Commitme
   };
 
   const statusBadgeStyle = (status: string) => {
-    switch (status.toLowerCase()) {
-      case 'acknowledged':
+    switch (status) {
+      case 'Acknowledged':
         return {
           background: '#d1fae5',
           color: '#065f46',
           label: '✓ Acknowledged (स्वीकृत)',
         };
-      case 'disputed':
+      case 'Disputed':
         return {
           background: '#fee2e2',
           color: '#991b1b',
           label: '⚠️ Disputed (आपत्ति)',
+        };
+      case 'Corrected - awaiting worker':
+        return {
+          background: '#fef3c7',
+          color: '#92400e',
+          label: '⚖️ Corrected - awaiting worker (मालिक ने बदला)',
         };
       default:
         return {
@@ -160,22 +228,22 @@ export default function CommitmentCard({ commitment, onRefresh, lang }: Commitme
       layout
       initial={{ opacity: 0, y: 20 }}
       animate={{ opacity: 1, y: 0 }}
-      className="rounded-2xl overflow-hidden shadow-sm hover:shadow-md transition-shadow border border-[#f5edda]"
+      className="rounded-2xl overflow-hidden shadow-xs hover:shadow-md transition-shadow border border-[#f5edda]"
       style={{
         background: 'white',
-        borderColor: isSettled ? 'var(--success)' : undefined,
+        borderColor: isAwaitingWorker ? '#f59e0b' : isSettled ? 'var(--success)' : undefined,
       }}
     >
       {/* Header */}
       <div className="p-4 cursor-pointer" onClick={toggleExpanded}>
         <div className="flex items-start justify-between mb-2">
           <div>
-            <div className="flex items-center gap-2 mb-1 flex-wrap">
+            <div className="flex items-center gap-1.5 mb-1 flex-wrap">
               <span className="font-bold text-base md:text-lg" style={{ color: 'var(--forest-dark)' }}>
                 {c.counterparty}
               </span>
               <span
-                className="text-[11px] px-2 py-0.5 rounded-full font-medium"
+                className="text-[10px] px-2 py-0.5 rounded-full font-bold"
                 style={{
                   background: badge.background,
                   color: badge.color,
@@ -184,13 +252,21 @@ export default function CommitmentCard({ commitment, onRefresh, lang }: Commitme
                 {badge.label}
               </span>
             </div>
-            <p className="text-[11px]" style={{ color: 'var(--text-light)' }}>
-              {new Date(c.created_at).toLocaleDateString('en-IN', {
-                day: 'numeric',
-                month: 'short',
-                year: 'numeric',
-              })}
-            </p>
+            <div className="flex items-center gap-2 text-[11px] text-[#888]">
+              <span>
+                {new Date(c.created_at).toLocaleDateString('en-IN', {
+                  day: 'numeric',
+                  month: 'short',
+                  year: 'numeric',
+                })}
+              </span>
+              {/* Due Date Badge (Item 6) */}
+              {c.due_date && (
+                <span className="bg-blue-50 text-blue-700 px-2 py-0.5 rounded-md font-medium text-[10px] border border-blue-200">
+                  📅 Due: {new Date(c.due_date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}
+                </span>
+              )}
+            </div>
           </div>
           <div className="text-right">
             <p className="text-[11px]" style={{ color: 'var(--text-light)' }}>
@@ -204,6 +280,23 @@ export default function CommitmentCard({ commitment, onRefresh, lang }: Commitme
             </p>
           </div>
         </div>
+
+        {/* Negotiation ladder on card (Item 2) */}
+        {negotiationOffers.length > 1 && (
+          <div className="my-2 p-2 rounded-xl bg-[#fffbeb] border border-[#fef08a] text-[11px] flex items-center justify-between">
+            <span className="text-[#92400e] font-semibold">🤝 Negotiation:</span>
+            <div className="flex items-center gap-1.5 font-mono">
+              {negotiationOffers.map((o, idx) => (
+                <span key={idx} className="flex items-center gap-1">
+                  <span className={idx === negotiationOffers.length - 1 ? 'font-bold text-[#1b4332]' : 'line-through text-gray-400'}>
+                    ₹{o}
+                  </span>
+                  {idx < negotiationOffers.length - 1 && <span className="text-amber-500 font-bold">→</span>}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Summary row */}
         <div className="flex gap-2.5 text-xs mt-1 flex-wrap" style={{ color: 'var(--text-mid)' }}>
@@ -240,7 +333,7 @@ export default function CommitmentCard({ commitment, onRefresh, lang }: Commitme
               className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#fdf8f0] border border-[#f5edda] text-[#1b4332] font-medium hover:bg-[#f5edda] transition active:scale-95 text-[11px]"
             >
               <span>🔗</span>
-              <span>{copied ? (lang === 'hi-IN' ? 'Copied! ✓' : 'Link Copied! ✓') : (lang === 'hi-IN' ? 'Share link' : 'Share link')}</span>
+              <span>{copied ? 'Copied! ✓' : 'Share link'}</span>
             </button>
 
             <button
@@ -258,6 +351,93 @@ export default function CommitmentCard({ commitment, onRefresh, lang }: Commitme
           </span>
         </div>
       </div>
+
+      {/* Discrepancy Box if employer corrected (Item 1) */}
+      {(isAwaitingWorker || (discrepancy && discrepancy.hasDiscrepancy)) && (
+        <div className="mx-4 mb-3 p-3.5 rounded-xl bg-[#fffbeb] border border-[#f59e0b] text-xs">
+          <div className="flex items-center justify-between mb-2">
+            <span className="font-bold text-[#b45309] flex items-center gap-1">
+              <span>⚖️</span> Malik Ne Sudhaar Kiya / Discrepancy
+            </span>
+            <span className="text-[10px] bg-amber-200 text-amber-900 px-2 py-0.5 rounded-full font-bold">
+              Action Required
+            </span>
+          </div>
+
+          {/* Comparison Table */}
+          {discrepancy && (
+            <div className="bg-white rounded-lg p-2 border border-amber-200 mb-2 overflow-x-auto">
+              <table className="w-full text-[11px] text-left">
+                <thead>
+                  <tr className="border-b border-gray-100 text-[#888]">
+                    <th className="py-1">Vivran</th>
+                    <th className="py-1">Aapka Daawa</th>
+                    <th className="py-1">Malik Ka</th>
+                    <th className="py-1 text-right">Antar (Diff)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-50">
+                  <tr>
+                    <td className="py-1 font-medium">Kaam Din</td>
+                    <td className="py-1">{discrepancy.workerClaim.daysWorked} din</td>
+                    <td className="py-1 font-semibold text-amber-800">{discrepancy.employerVersion.daysWorked} din</td>
+                    <td className="py-1 text-right font-mono">{discrepancy.difference?.daysDiff ?? discrepancy.diff?.daysWorked ?? 0} din</td>
+                  </tr>
+                  <tr>
+                    <td className="py-1 font-medium">Rozana Rate</td>
+                    <td className="py-1">₹{discrepancy.workerClaim.dailyWage}</td>
+                    <td className="py-1 font-semibold text-amber-800">₹{discrepancy.employerVersion.dailyWage}</td>
+                    <td className="py-1 text-right font-mono">₹{discrepancy.difference?.wageDiff ?? discrepancy.diff?.dailyWage ?? 0}</td>
+                  </tr>
+                  <tr>
+                    <td className="py-1 font-medium">Pehle Mila</td>
+                    <td className="py-1">₹{discrepancy.workerClaim.amountReceived}</td>
+                    <td className="py-1 font-semibold text-amber-800">₹{discrepancy.employerVersion.amountReceived}</td>
+                    <td className="py-1 text-right font-mono">₹{discrepancy.difference?.receivedDiff ?? discrepancy.diff?.amountReceived ?? 0}</td>
+                  </tr>
+                  <tr className="bg-amber-50/60 font-bold">
+                    <td className="py-1">Kul Baaki</td>
+                    <td className="py-1">₹{discrepancy.workerClaim.outstanding.toLocaleString('en-IN')}</td>
+                    <td className="py-1 text-amber-900">₹{discrepancy.employerVersion.outstanding.toLocaleString('en-IN')}</td>
+                    <td className="py-1 text-right text-rose-700">₹{Math.abs(discrepancy.difference?.outstandingDiff ?? discrepancy.diff?.outstandingRupees ?? 0).toLocaleString('en-IN')}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Mandated Discrepancy Note */}
+          <div className="p-2 bg-amber-100/60 rounded-lg text-[11px] text-[#92400e] font-semibold mb-3">
+            ⚖️ BolProof does not decide who is right. (बोलप्रूफ यह तय नहीं करता कि कौन सही है।)
+          </div>
+
+          {/* Worker Decision Buttons */}
+          {isAwaitingWorker && (
+            <div className="flex gap-2">
+              <button
+                disabled={resolvingWorkerAction}
+                onClick={() => handleWorkerResolution('worker_accept_correction')}
+                className="flex-1 py-2 px-3 rounded-lg bg-[#2d6a4f] hover:bg-[#1b4332] text-white font-bold text-[11px] transition active:scale-95 disabled:opacity-50"
+              >
+                ✓ Swikaar karein (Accept)
+              </button>
+              <button
+                disabled={resolvingWorkerAction}
+                onClick={() => handleWorkerResolution('worker_dispute_correction')}
+                className="flex-1 py-2 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] transition active:scale-95 disabled:opacity-50"
+              >
+                ⚠️ Asahmati rakhein (Keep Disputing)
+              </button>
+            </div>
+          )}
+
+          {workerActionMsg && (
+            <p className="mt-2 text-[11px] font-bold text-center text-[#1b4332]">
+              {workerActionMsg}
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Expanded detail */}
       {expanded && (

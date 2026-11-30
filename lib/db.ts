@@ -66,6 +66,12 @@ export interface DiscrepancyComparison {
     receivedDiff: number;
     outstandingDiff: number;
   };
+  diff?: {
+    daysWorked: number;
+    dailyWage: number;
+    amountReceived: number;
+    outstandingRupees: number;
+  };
   note: string;
 }
 
@@ -491,6 +497,12 @@ export async function getDiscrepancyComparison(id: number): Promise<DiscrepancyC
         wageDiff: workerWage - empWage,
         receivedDiff: workerReceived - empReceived,
         outstandingDiff: workerOutstanding - empOutstanding,
+      },
+      diff: {
+        daysWorked: workerDays - empDays,
+        dailyWage: workerWage - empWage,
+        amountReceived: workerReceived - empReceived,
+        outstandingRupees: workerOutstanding - empOutstanding,
       },
       note: 'BolProof does not decide who is right',
     };
