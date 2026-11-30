@@ -64,7 +64,7 @@ describe('Employer action & event ledger', () => {
     expect(disputeEvent?.details).toContain('barish');
   });
 
-  it('employer can correct terms and acknowledge', async () => {
+  it('employer can correct terms and set awaiting worker status', async () => {
     const updated = await updateCommitmentStatus({
       id: commitmentId,
       action: 'correct',
@@ -76,11 +76,7 @@ describe('Employer action & event ledger', () => {
       },
     });
 
-    expect(updated.status).toBe('Acknowledged');
-    expect(updated.days_worked).toBe(8);
-    expect(updated.daily_wage).toBe(700);
-    expect(updated.earned).toBe(5600); // 8 * 700
-    expect(updated.outstanding).toBe(3600); // 5600 - 2000
+    expect(updated.status).toBe('Corrected - awaiting worker');
 
     const events = await getEventsForCommitment(commitmentId);
     const correctEvent = events.find((e) => e.event_type === 'corrected');

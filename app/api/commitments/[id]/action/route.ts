@@ -1,9 +1,22 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { getCommitment, updateCommitmentStatus, getEventsForCommitment, getPaymentsForCommitment } from '@/lib/db';
+import {
+  getCommitment,
+  updateCommitmentStatus,
+  getEventsForCommitment,
+  getPaymentsForCommitment,
+  getDiscrepancyComparison,
+  verifyEventChain,
+} from '@/lib/db';
 
 const ActionSchema = z.object({
-  action: z.enum(['accept', 'dispute', 'correct']),
+  action: z.enum([
+    'accept',
+    'dispute',
+    'correct',
+    'worker_accept_correction',
+    'worker_dispute_correction',
+  ]),
   reason: z.string().max(1000).optional(),
   correction: z
     .object({
@@ -34,12 +47,21 @@ export async function GET(
     return NextResponse.json({ error: 'commitment not found' }, { status: 404 });
   }
 
-  const [events, payments] = await Promise.all([
+  const [events, payments, discrepancy] = await Promise.all([
     getEventsForCommitment(commitmentId),
     getPaymentsForCommitment(commitmentId),
+    getDiscrepancyComparison(commitmentId),
   ]);
 
-  return NextResponse.json({ commitment, events, payments });
+  const chainVerification = verifyEventChain(events);
+
+  return NextResponse.json({
+    commitment,
+    events,
+    payments,
+    discrepancy,
+    chainVerification,
+  });
 }
 
 export async function POST(
@@ -70,9 +92,18 @@ export async function POST(
       reason: parsed.data.reason,
       correction: parsed.data.correction,
     });
-    const events = await getEventsForCommitment(commitmentId);
+    const [events, discrepancy] = await Promise.all([
+      getEventsForCommitment(commitmentId),
+      getDiscrepancyComparison(commitmentId),
+    ]);
+    const chainVerification = verifyEventChain(events);
 
-    return NextResponse.json({ commitment: updatedCommitment, events });
+    return NextResponse.json({
+      commitment: updatedCommitment,
+      events,
+      discrepancy,
+      chainVerification,
+    });
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : 'failed to update commitment' },
