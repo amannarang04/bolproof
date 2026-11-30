@@ -1,26 +1,84 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --forest: #2d6a4f;
+  --forest-dark: #1b4332;
+  --forest-light: #40916c;
+  --ivory: #fdf8f0;
+  --ivory-dark: #f5edda;
+  --marigold: #f4a228;
+  --marigold-light: #fbbf24;
+  --text-dark: #1a1a1a;
+  --text-mid: #4a4a4a;
+  --text-light: #888;
+  --danger: #dc2626;
+  --success: #16a34a;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+@theme {
+  --color-forest: var(--forest);
+  --color-forest-dark: var(--forest-dark);
+  --color-forest-light: var(--forest-light);
+  --color-ivory: var(--ivory);
+  --color-ivory-dark: var(--ivory-dark);
+  --color-marigold: var(--marigold);
+  --color-marigold-light: var(--marigold-light);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+* {
+  box-sizing: border-box;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--ivory);
+  color: var(--text-dark);
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  -webkit-tap-highlight-color: transparent;
 }
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 4px;
+}
+::-webkit-scrollbar-track {
+  background: var(--ivory-dark);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--forest-light);
+  border-radius: 4px;
+}
+
+/* Voice orb pulse animation */
+@keyframes orbPulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.08); opacity: 0.9; }
+}
+
+@keyframes ripple {
+  0% { transform: scale(0.9); opacity: 0.6; }
+  100% { transform: scale(2); opacity: 0; }
+}
+
+.orb-listening .ripple {
+  animation: ripple 1.2s ease-out infinite;
+}
+
+/* Card fly-in */
+@keyframes flyInLeft {
+  from { transform: translateX(-60px) rotate(-6deg); opacity: 0; }
+  to   { transform: translateX(0) rotate(0deg); opacity: 1; }
+}
+
+@keyframes flyInRight {
+  from { transform: translateX(60px) rotate(6deg); opacity: 0; }
+  to   { transform: translateX(0) rotate(0deg); opacity: 1; }
+}
+
+@keyframes flyInUp {
+  from { transform: translateY(40px); opacity: 0; }
+  to   { transform: translateY(0); opacity: 1; }
+}
+
+.fly-in-left  { animation: flyInLeft  0.5s cubic-bezier(.22,.68,0,1.2) forwards; }
+.fly-in-right { animation: flyInRight 0.5s cubic-bezier(.22,.68,0,1.2) forwards; }
+.fly-in-up    { animation: flyInUp    0.5s cubic-bezier(.22,.68,0,1.2) forwards; }

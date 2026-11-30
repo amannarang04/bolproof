@@ -1,0 +1,20 @@
+services:
+  bolproof:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bolproof-app
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - HOSTNAME=0.0.0.0
+      - DATABASE_PATH=/app/data/bolproof.db
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      - bolproof-data:/app/data
+
+volumes:
+  bolproof-data:
+    name: bolproof-db-data
