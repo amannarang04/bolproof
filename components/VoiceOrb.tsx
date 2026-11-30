@@ -1,43 +1,28 @@
 'use client';
 
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import type { FlowState } from '@/app/page';
 
 interface VoiceOrbProps {
   state: FlowState;
-  lang: 'hi-IN' | 'en-IN';
+  lang: string;
   onTranscript: (text: string) => void;
   onTextInput: (text: string) => void;
+  isHandsFree?: boolean;
+  onToggleHandsFree?: () => void;
+  autoListenSignal?: number;
 }
 
-// Extend Window with SpeechRecognition (not in all TS lib versions)
-interface SpeechRecognitionEvent extends Event {
-  resultIndex: number;
-  results: SpeechRecognitionResultList;
-}
-
-interface SpeechRecognitionInstance extends EventTarget {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  maxAlternatives: number;
-  start(): void;
-  stop(): void;
-  onstart: ((this: SpeechRecognitionInstance, ev: Event) => void) | null;
-  onend: ((this: SpeechRecognitionInstance, ev: Event) => void) | null;
-  onerror: ((this: SpeechRecognitionInstance, ev: Event) => void) | null;
-  onresult: ((this: SpeechRecognitionInstance, ev: SpeechRecognitionEvent) => void) | null;
-}
-
-declare global {
-  interface Window {
-    SpeechRecognition: { new(): SpeechRecognitionInstance };
-    webkitSpeechRecognition: { new(): SpeechRecognitionInstance };
-  }
-}
-
-export default function VoiceOrb({ state, lang, onTranscript, onTextInput }: VoiceOrbProps) {
+export default function VoiceOrb({
+  state,
+  lang,
+  onTranscript,
+  onTextInput,
+  isHandsFree = false,
+  onToggleHandsFree,
+  autoListenSignal = 0,
+}: VoiceOrbProps) {
   const [isListening, setIsListening] = useState(false);
   const [interimText, setInterimText] = useState('');
   const [textInput, setTextInput] = useState('');
@@ -51,11 +36,18 @@ export default function VoiceOrb({ state, lang, onTranscript, onTextInput }: Voi
     state === 'confirming';
 
   const startListening = useCallback(() => {
+    if (typeof window === 'undefined') return;
     const SpeechRecognitionCtor =
       window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognitionCtor) {
       setShowText(true);
       return;
+    }
+
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // ignore
     }
 
     const recognition = new SpeechRecognitionCtor();
@@ -88,7 +80,9 @@ export default function VoiceOrb({ state, lang, onTranscript, onTextInput }: Voi
     recognition.onerror = () => {
       setIsListening(false);
       setInterimText('');
-      setShowText(true);
+      if (!isHandsFree) {
+        setShowText(true);
+      }
     };
 
     recognition.onend = () => {
@@ -100,14 +94,30 @@ export default function VoiceOrb({ state, lang, onTranscript, onTextInput }: Voi
       recognition.start();
     } catch {
       setIsListening(false);
-      setShowText(true);
+      if (!isHandsFree) {
+        setShowText(true);
+      }
     }
-  }, [lang, onTranscript]);
+  }, [lang, onTranscript, isHandsFree]);
 
   const stopListening = useCallback(() => {
-    recognitionRef.current?.stop();
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // ignore
+    }
     setIsListening(false);
   }, []);
+
+  // Listen to autoListenSignal from hands-free conversation loop
+  useEffect(() => {
+    if (autoListenSignal > 0 && isHandsFree) {
+      const timer = setTimeout(() => {
+        startListening();
+      }, 350);
+      return () => clearTimeout(timer);
+    }
+  }, [autoListenSignal, isHandsFree, startListening]);
 
   const handleOrbClick = () => {
     if (!isActive) return;
@@ -133,23 +143,43 @@ export default function VoiceOrb({ state, lang, onTranscript, onTextInput }: Voi
     ? 'var(--marigold)'
     : state === 'confirming'
     ? 'var(--marigold)'
+    : isHandsFree
+    ? '#059669'
     : 'var(--forest)';
 
-  const orbLabel = isListening
-    ? 'सुन रहा हूँ... रुकने के लिए दबाएं'
-    : state === 'processing'
-    ? '...'
-    : state === 'confirming'
-    ? 'Haan bolkar confirm karein'
-    : state === 'followup'
-    ? 'Jawab boliye'
-    : state === 'done'
-    ? '✅'
-    : 'बोलिए / Tap to speak';
-
   return (
-    <div className="flex flex-col items-center gap-5">
-      {/* Orb */}
+    <div className="flex flex-col items-center gap-4 w-full">
+      {/* Hands-free Toggle Button (Item 3) */}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={onToggleHandsFree}
+          className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border transition active:scale-95 ${
+            isHandsFree
+              ? 'bg-emerald-100 text-emerald-800 border-emerald-400 shadow-xs'
+              : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
+          }`}
+        >
+          <span className={`w-2 h-2 rounded-full ${isHandsFree ? 'bg-emerald-500 animate-ping' : 'bg-gray-400'}`} />
+          <span>{isHandsFree ? '⚡ Hands-free On (लगातार मोड)' : '🎙️ Hands-free Mode'}</span>
+        </button>
+
+        {isHandsFree && (
+          <span className="text-[10px] text-emerald-700 font-medium">
+            (One tap to loop conversation)
+          </span>
+        )}
+      </div>
+
+      {/* Visible State Indicator (Item 3) */}
+      {isHandsFree && isListening && (
+        <div className="px-3 py-1 bg-emerald-50 border border-emerald-300 rounded-full text-xs text-emerald-800 font-semibold animate-pulse flex items-center gap-1.5">
+          <span className="text-sm">🎧</span>
+          <span>Hands-free: Jawab sun raha hoon (Haan / Nahi / Sudhaar)...</span>
+        </div>
+      )}
+
+      {/* Main Orb */}
       <div className="relative flex items-center justify-center" style={{ width: 160, height: 160 }}>
         {/* Ripple rings */}
         {isListening && (
@@ -169,7 +199,7 @@ export default function VoiceOrb({ state, lang, onTranscript, onTextInput }: Voi
           </>
         )}
 
-        {/* Main orb */}
+        {/* Main button */}
         <motion.button
           onClick={handleOrbClick}
           disabled={!isActive && !isListening}
@@ -185,7 +215,7 @@ export default function VoiceOrb({ state, lang, onTranscript, onTextInput }: Voi
           transition={isListening ? { duration: 0.9, repeat: Infinity } : {}}
         >
           <span className="text-4xl mb-1" role="img" aria-label="mic">
-            {isListening ? '🔴' : state === 'processing' ? '⏳' : '🎙️'}
+            {isListening ? '🔴' : state === 'processing' ? '⏳' : isHandsFree ? '⚡' : '🎙️'}
           </span>
           <span className="text-white text-xs font-semibold text-center px-2 leading-tight">
             {isListening
@@ -194,73 +224,56 @@ export default function VoiceOrb({ state, lang, onTranscript, onTextInput }: Voi
               ? '...'
               : state === 'confirming'
               ? 'Haan?'
-              : 'बोलिए'}
+              : state === 'followup'
+              ? 'Jawab?'
+              : isHandsFree
+              ? 'Tap to start loop'
+              : 'बोलिए / Speak'}
           </span>
         </motion.button>
       </div>
 
-      {/* Interim transcript */}
-      <AnimatePresence>
-        {interimText && (
-          <motion.p
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0 }}
-            className="text-sm italic text-center max-w-xs"
-            style={{ color: 'var(--text-mid)' }}
-          >
-            {interimText}
-          </motion.p>
-        )}
-      </AnimatePresence>
-
-      {/* Orb label (not listening) */}
-      {!isListening && !interimText && isActive && (
-        <p className="text-sm text-center" style={{ color: 'var(--text-mid)' }}>
-          {orbLabel}
+      {/* Interim text during recognition */}
+      {interimText && (
+        <p className="text-xs italic text-center text-[#2d6a4f] max-w-xs animate-pulse">
+          &ldquo;{interimText}&rdquo;
         </p>
       )}
 
-      {/* Text input toggle */}
-      <button
-        className="text-xs underline"
-        style={{ color: 'var(--forest-light)' }}
-        onClick={() => setShowText(v => !v)}
-      >
-        {showText ? '✕ Text band karein' : '⌨️ Type karein (fallback)'}
-      </button>
-
-      <AnimatePresence>
-        {showText && (
-          <motion.form
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: 'auto' }}
-            exit={{ opacity: 0, height: 0 }}
-            onSubmit={handleTextSubmit}
-            className="w-full max-w-xs flex gap-2"
+      {/* Manual text input fallback */}
+      <div className="w-full flex flex-col items-center">
+        {!showText ? (
+          <button
+            onClick={() => setShowText(true)}
+            className="text-xs text-[#888] hover:text-[#1a1a1a] underline transition"
           >
+            ⌨️ Likhein / Type instead
+          </button>
+        ) : (
+          <form onSubmit={handleTextSubmit} className="w-full flex gap-2 max-w-sm mt-2">
             <input
               type="text"
               value={textInput}
-              onChange={e => setTextInput(e.target.value)}
-              placeholder="Yahan type karein..."
-              className="flex-1 rounded-xl px-4 py-3 text-sm border-2 outline-none focus:border-forest"
-              style={{
-                borderColor: 'var(--forest-light)',
-                background: 'white',
-                fontSize: '16px', // prevent mobile zoom
-              }}
+              onChange={(e) => setTextInput(e.target.value)}
+              placeholder="Jaise: 12 din kaam, 800 roz, 4000 mila Ramesh se"
+              className="flex-1 rounded-xl px-3 py-2 text-xs border border-gray-300 focus:outline-none focus:ring-2 focus:ring-[#2d6a4f]"
             />
             <button
               type="submit"
-              className="px-4 py-3 rounded-xl text-white font-bold"
-              style={{ background: 'var(--forest)' }}
+              className="bg-[#2d6a4f] text-white px-4 py-2 rounded-xl text-xs font-bold active:scale-95"
             >
-              ➤
+              Send
             </button>
-          </motion.form>
+            <button
+              type="button"
+              onClick={() => setShowText(false)}
+              className="px-2 text-xs text-gray-500 hover:text-gray-800"
+            >
+              ✕
+            </button>
+          </form>
         )}
-      </AnimatePresence>
+      </div>
     </div>
   );
 }

@@ -6,7 +6,7 @@ import CommitmentCard from '@/components/CommitmentCard';
 import ExtractionTiles from '@/components/ExtractionTiles';
 import FollowUpModal from '@/components/FollowUpModal';
 import ConsentBanner from '@/components/ConsentBanner';
-import { speak } from '@/lib/speech';
+import { speak, type SupportedLang } from '@/lib/speech';
 import { parseHinglish, parseSpokenNumber } from '@/lib/parser';
 import type { Commitment } from '@/lib/db';
 
@@ -29,11 +29,23 @@ export interface ExtractResult {
   outstanding: number | null;
   missingFields: string[];
   confidence: string;
+  dueDate?: string | null;
+  dueDateLabel?: string | null;
+  negotiationOffers?: number[];
+  needsNegotiationClarification?: boolean;
 }
+
+const LANGUAGES: { code: SupportedLang; label: string; beta: boolean }[] = [
+  { code: 'hi-IN', label: 'हिंदी (Hindi)', beta: false },
+  { code: 'en-IN', label: 'English', beta: false },
+  { code: 'mr-IN', label: 'मराठी (Marathi)', beta: true },
+  { code: 'ta-IN', label: 'தமிழ் (Tamil)', beta: true },
+  { code: 'bn-IN', label: 'বাংলা (Bengali)', beta: true },
+];
 
 export default function HomePage() {
   const [state, setState] = useState<FlowState>('idle');
-  const [lang, setLang] = useState<'hi-IN' | 'en-IN'>('hi-IN');
+  const [lang, setLang] = useState<SupportedLang>('hi-IN');
   const [consentGiven, setConsentGiven] = useState(false);
   const [transcript, setTranscript] = useState('');
   const [extractResult, setExtractResult] = useState<ExtractResult | null>(null);
@@ -44,11 +56,30 @@ export default function HomePage() {
   const [sourceText, setSourceText] = useState('');
   const [parserStatus, setParserStatus] = useState<string>('checking...');
   const [initialLoading, setInitialLoading] = useState(true);
+  const [seeding, setSeeding] = useState(false);
   const paymentRequestKeyRef = useRef<string | null>(null);
   const [paymentTarget, setPaymentTarget] = useState<{
     payer: string;
     amount: number;
   } | null>(null);
+
+  // Item 3: Hands-free conversation mode
+  const [isHandsFree, setIsHandsFree] = useState(false);
+  const [autoListenSignal, setAutoListenSignal] = useState(0);
+  const isHandsFreeRef = useRef(false);
+
+  useEffect(() => {
+    isHandsFreeRef.current = isHandsFree;
+  }, [isHandsFree]);
+
+  const speakHandsFree = useCallback((text: string, onFinish?: () => void) => {
+    speak(text, lang, () => {
+      if (isHandsFreeRef.current) {
+        setAutoListenSignal((s) => s + 1);
+      }
+      onFinish?.();
+    });
+  }, [lang]);
 
   // Load commitments
   const loadCommitments = useCallback(async () => {
@@ -90,6 +121,22 @@ export default function HomePage() {
     });
   }, [loadCommitments, lang]);
 
+  // Item 10: Seed demo data handler
+  const handleSeedDemoData = async () => {
+    setSeeding(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/demo-seed', { method: 'POST' });
+      if (!res.ok) throw new Error('Seed failed');
+      await loadCommitments();
+      speakHandsFree('Demo data darj ho gaya. Teen realistic samjhaute load ho chuke hain.');
+    } catch {
+      setError('Demo data load nahi ho paya.');
+    } finally {
+      setSeeding(false);
+    }
+  };
+
   const handleConfirm = useCallback(async () => {
     if (
       !extractResult ||
@@ -111,10 +158,12 @@ export default function HomePage() {
           dailyWage: extractResult.dailyWage,
           amountReceived: extractResult.amountReceived,
           rawText: sourceText || transcript,
+          dueDate: extractResult.dueDate,
+          negotiationOffers: extractResult.negotiationOffers,
         }),
       });
       if (!response.ok) throw new Error('Commitment could not be saved.');
-      speak('Darj ho gaya. Seedha aur pakka.', lang);
+      speakHandsFree('Darj ho gaya. Seedha aur pakka.');
       setState('done');
       loadCommitments().catch(() => {
         setError(
@@ -137,7 +186,7 @@ export default function HomePage() {
       );
       setState('confirming');
     }
-  }, [extractResult, transcript, sourceText, lang, loadCommitments]);
+  }, [extractResult, transcript, sourceText, lang, loadCommitments, speakHandsFree]);
 
   const handlePaymentConfirm = useCallback(async () => {
     if (!paymentTarget || !paymentRequestKeyRef.current) return;
@@ -145,7 +194,7 @@ export default function HomePage() {
       c.counterparty.toLowerCase().includes(paymentTarget.payer.toLowerCase())
     );
     if (!matches.length) {
-      speak('Is naam ka koi commitment nahi mila.', lang);
+      speakHandsFree('Is naam ka koi commitment nahi mila.');
       setError(
         lang === 'hi-IN'
           ? `${paymentTarget.payer} ke naam ka koi commitment nahi mila.`
@@ -167,7 +216,7 @@ export default function HomePage() {
         }),
       });
       if (!response.ok) throw new Error('Payment could not be saved.');
-      speak(`${paymentTarget.amount.toLocaleString('en-IN')} rupaye darj ho gaye.`, lang);
+      speakHandsFree(`${paymentTarget.amount.toLocaleString('en-IN')} rupaye darj ho gaye.`);
       setState('done');
       loadCommitments().catch(() => {
         setError(
@@ -189,7 +238,7 @@ export default function HomePage() {
       );
       setState('confirming');
     }
-  }, [paymentTarget, commitments, lang, loadCommitments]);
+  }, [paymentTarget, commitments, lang, loadCommitments, speakHandsFree]);
 
   const handleFollowUpAnswer = useCallback(
     async (field: string, rawValue: number | string) => {
@@ -204,7 +253,7 @@ export default function HomePage() {
 
       if (updated.missingFields.length > 0) {
         setExtractResult(updated);
-        speak(getFollowUpText(updated.missingFields[0], lang), lang);
+        speakHandsFree(getFollowUpText(updated.missingFields[0], lang, updated.needsNegotiationClarification));
         setState('followup');
         return;
       }
@@ -212,7 +261,7 @@ export default function HomePage() {
       try {
         const completed = await computeWagesForExtraction(updated);
         setExtractResult(completed);
-        speak(buildReadback(completed), lang);
+        speakHandsFree(buildReadback(completed));
         setState('confirming');
       } catch {
         setError(
@@ -223,7 +272,7 @@ export default function HomePage() {
         setState('confirming');
       }
     },
-    [extractResult, lang]
+    [extractResult, lang, speakHandsFree]
   );
 
   const handleCorrection = useCallback(async (correctionText: string) => {
@@ -237,6 +286,8 @@ export default function HomePage() {
       daysWorked: parsed.daysWorked ?? extractResult.daysWorked,
       dailyWage: parsed.dailyWage ?? extractResult.dailyWage,
       amountReceived: parsed.amountReceived ?? extractResult.amountReceived,
+      dueDate: parsed.dueDate ?? extractResult.dueDate,
+      dueDateLabel: parsed.dueDateLabel ?? extractResult.dueDateLabel,
       earned: null,
       outstanding: null,
       missingFields: [],
@@ -247,7 +298,8 @@ export default function HomePage() {
       parsed.counterparty !== null ||
       parsed.daysWorked !== null ||
       parsed.dailyWage !== null ||
-      parsed.amountReceived !== null;
+      parsed.amountReceived !== null ||
+      parsed.dueDate !== undefined;
 
     if (!hasNewInfo) {
       setError(
@@ -255,7 +307,7 @@ export default function HomePage() {
           ? 'Sudhaar samajh nahi aaya. Jaise: "nahi, 10 din" ya "roz 600 rupaye".'
           : 'Correction not understood. E.g. "no, 10 days" or "600 daily".'
       );
-      speak('Kaunsi baat theek karni hai? Naya sahi jawab boliye.', lang);
+      speakHandsFree('Kaunsi baat theek karni hai? Naya sahi jawab boliye.');
       setState('confirming');
       return;
     }
@@ -264,7 +316,7 @@ export default function HomePage() {
     setState('processing');
     if (updated.missingFields.length > 0) {
       setExtractResult(updated);
-      speak(getFollowUpText(updated.missingFields[0], lang), lang);
+      speakHandsFree(getFollowUpText(updated.missingFields[0], lang, updated.needsNegotiationClarification));
       setState('followup');
       return;
     }
@@ -272,7 +324,7 @@ export default function HomePage() {
     try {
       const completed = await computeWagesForExtraction(updated);
       setExtractResult(completed);
-      speak(buildReadback(completed), lang);
+      speakHandsFree(buildReadback(completed));
       setState('confirming');
     } catch {
       setError(
@@ -282,7 +334,7 @@ export default function HomePage() {
       );
       setState('confirming');
     }
-  }, [extractResult, lang]);
+  }, [extractResult, lang, speakHandsFree]);
 
   const handleInput = useCallback(async (text: string) => {
     const input = text.trim();
@@ -319,7 +371,7 @@ export default function HomePage() {
             ? 'Yeh jawab samajh nahi aaya. Dobara boliye ya type karein.'
             : 'Could not understand the number. Please speak or type again.'
         );
-        speak(getFollowUpText(field, lang), lang);
+        speakHandsFree(getFollowUpText(field, lang, extractResult.needsNegotiationClarification));
         return;
       }
       await handleFollowUpAnswer(field, value);
@@ -335,16 +387,24 @@ export default function HomePage() {
       });
       if (!queryResponse.ok) throw new Error('Query failed.');
       const query = await queryResponse.json();
-      if (query.type === 'balance_total' || query.type === 'balance_by_name') {
-        speak(query.spokenResponse, lang);
+
+      // Handled balance queries, due date queries (Item 6), and weekly summaries (Item 7)
+      if (
+        query.type === 'balance_total' ||
+        query.type === 'balance_by_name' ||
+        query.type === 'due_date_query' ||
+        query.type === 'weekly_summary'
+      ) {
+        speakHandsFree(query.spokenResponse);
         setQueryResponse(query.spokenResponse);
         setState('query_result');
         return;
       }
+
       if (query.type === 'payment_intent') {
         paymentRequestKeyRef.current = crypto.randomUUID();
         setPaymentTarget({ payer: query.payer, amount: query.amount });
-        speak(query.spokenResponse, lang);
+        speakHandsFree(query.spokenResponse);
         setState('confirming');
         return;
       }
@@ -359,10 +419,10 @@ export default function HomePage() {
       const extracted: ExtractResult = await extractionResponse.json();
       setExtractResult(extracted);
       if (extracted.missingFields.length > 0) {
-        speak(getFollowUpText(extracted.missingFields[0], lang), lang);
+        speakHandsFree(getFollowUpText(extracted.missingFields[0], lang, extracted.needsNegotiationClarification));
         setState('followup');
       } else {
-        speak(buildReadback(extracted), lang);
+        speakHandsFree(buildReadback(extracted));
         setState('confirming');
       }
     } catch {
@@ -382,7 +442,10 @@ export default function HomePage() {
     handleCorrection,
     handleFollowUpAnswer,
     handlePaymentConfirm,
+    speakHandsFree,
   ]);
+
+  const activeLangConfig = LANGUAGES.find((l) => l.code === lang) || LANGUAGES[0];
 
   if (!consentGiven) {
     return <ConsentBanner onAccept={() => setConsentGiven(true)} />;
@@ -390,7 +453,7 @@ export default function HomePage() {
 
   return (
     <main className="min-h-screen flex flex-col items-center px-4 pb-20 w-full" style={{ background: 'var(--ivory)' }}>
-      {/* Mobile container centered max 390px - 440px */}
+      {/* Mobile container centered max 420px */}
       <div className="w-full max-w-[420px] flex flex-col items-center">
         {/* Header */}
         <header className="w-full py-4 flex items-center justify-between">
@@ -402,21 +465,32 @@ export default function HomePage() {
               Jo bola, woh darj hua · जो बोला, वो दर्ज हुआ
             </p>
           </div>
-          {/* Language Toggle */}
-          <button
-            onClick={() => setLang((l) => (l === 'hi-IN' ? 'en-IN' : 'hi-IN'))}
-            className="text-xs font-bold px-3 py-1.5 rounded-full border-2 transition-transform active:scale-95 shadow-sm"
-            style={{
-              borderColor: 'var(--forest)',
-              color: 'var(--forest)',
-              background: 'white',
-            }}
-          >
-            {lang === 'hi-IN' ? 'हिंदी (hi)' : 'English (en)'}
-          </button>
+
+          {/* Item 8: Language Selector Dropdown */}
+          <div className="flex items-center gap-1.5">
+            <select
+              value={lang}
+              onChange={(e) => setLang(e.target.value as SupportedLang)}
+              className="text-xs font-bold px-2 py-1.5 rounded-xl border-2 bg-white text-[#1b4332] border-[#2d6a4f] shadow-xs cursor-pointer outline-none"
+            >
+              {LANGUAGES.map((l) => (
+                <option key={l.code} value={l.code}>
+                  {l.label} {l.beta ? '· beta (needs Gemini key)' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
         </header>
 
-        {/* Offline Parser Status Badge */}
+        {/* Item 8: Beta language badge notice */}
+        {activeLangConfig.beta && (
+          <div className="w-full mb-3 px-3 py-1.5 bg-amber-50 border border-amber-300 rounded-xl text-[11px] text-amber-900 flex items-center justify-between">
+            <span>🌐 {activeLangConfig.label}: <strong>beta (needs Gemini key)</strong></span>
+            <span className="text-[10px] text-amber-700">Speech & UI active</span>
+          </div>
+        )}
+
+        {/* Offline Parser Status Badge & Demo Seed Button */}
         <div className="w-full mb-3 flex items-center justify-between px-3 py-1.5 rounded-xl bg-white border border-[#f5edda] text-[11px] shadow-xs">
           <div className="flex items-center gap-1.5">
             <span
@@ -425,15 +499,21 @@ export default function HomePage() {
               }`}
             />
             <span className="font-semibold text-[#1b4332]">
-              {parserStatus.includes('key not set') ? '⚡ Offline Rule-based Parser' : '✨ Gemini AI Parser'}
+              {parserStatus.includes('key not set') ? '⚡ Offline Rule-based' : '✨ Gemini AI'}
             </span>
           </div>
-          <span className="text-[10px] text-[#888] font-mono">
-            {parserStatus}
-          </span>
+
+          {/* Item 10: Seed Demo Data Button */}
+          <button
+            onClick={handleSeedDemoData}
+            disabled={seeding}
+            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#f0fdf4] text-[#166534] border border-[#bbf7d0] font-semibold hover:bg-[#dcfce7] transition active:scale-95 text-[10px]"
+          >
+            <span>{seeding ? '...' : '⚡ Seed Demo Data'}</span>
+          </button>
         </div>
 
-        {/* Outstanding Banner */}
+        {/* Total Outstanding Banner */}
         {totalOutstanding > 0 && (
           <div
             className="w-full rounded-2xl p-4 mb-4 flex items-center justify-between shadow-sm"
@@ -449,14 +529,18 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* Voice Orb */}
+        {/* Voice Orb with Hands-free Conversation Mode (Item 3) */}
         <div className="my-4 w-full flex flex-col items-center gap-3">
           <VoiceOrb
             state={state}
             lang={lang}
             onTranscript={handleInput}
             onTextInput={handleInput}
+            isHandsFree={isHandsFree}
+            onToggleHandsFree={() => setIsHandsFree((prev) => !prev)}
+            autoListenSignal={autoListenSignal}
           />
+
           {error && (
             <div className="w-full bg-red-50 border border-red-200 rounded-xl p-3 text-xs text-red-700 text-center">
               {error}
@@ -464,7 +548,7 @@ export default function HomePage() {
           )}
           {state === 'processing' && (
             <p className="text-xs font-semibold animate-pulse" style={{ color: 'var(--forest)' }}>
-              Samajh raha hoon... / Processing audio... 🤔
+              Samajh raha hoon... / Processing... 🤔
             </p>
           )}
           {state === 'done' && (
@@ -472,12 +556,14 @@ export default function HomePage() {
               ✅ Darj ho gaya! / Recorded successfully!
             </p>
           )}
+
+          {/* Spoken queries (Balance, Due date query, Weekly summary query) */}
           {state === 'query_result' && queryResponse && (
             <div
               className="w-full rounded-2xl p-4 text-center shadow-xs"
               style={{ background: 'var(--ivory-dark)', border: '2px solid var(--forest-light)' }}
             >
-              <p className="text-base font-bold" style={{ color: 'var(--forest-dark)' }}>
+              <p className="text-sm md:text-base font-bold" style={{ color: 'var(--forest-dark)' }}>
                 {queryResponse}
               </p>
               <button
@@ -493,7 +579,7 @@ export default function HomePage() {
           )}
         </div>
 
-        {/* Transcript display */}
+        {/* Live Transcript display */}
         {transcript && state !== 'idle' && state !== 'done' && (
           <div
             className="w-full rounded-xl p-3 mb-3 text-xs italic border border-[#f5edda]"
@@ -503,7 +589,7 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* Extraction Tiles (fly-in animation) */}
+        {/* Extraction Tiles (Item 1, 2, 6) */}
         {extractResult && (state === 'confirming' || state === 'saving') && !paymentTarget && (
           <ExtractionTiles
             data={extractResult}
@@ -554,7 +640,7 @@ export default function HomePage() {
           <FollowUpModal
             missingField={extractResult.missingFields[0]}
             partialData={extractResult}
-            lang={lang}
+            lang={lang === 'hi-IN' ? 'hi-IN' : 'en-IN'}
             onAnswer={handleFollowUpAnswer}
           />
         )}
@@ -565,9 +651,11 @@ export default function HomePage() {
             <h2 className="text-base font-bold" style={{ color: 'var(--forest-dark)' }}>
               📋 Commitments / समझौते
             </h2>
-            <span className="text-[11px] font-semibold text-[#888]">
-              {commitments.length} {commitments.length === 1 ? 'record' : 'records'}
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-semibold text-[#888]">
+                {commitments.length} {commitments.length === 1 ? 'record' : 'records'}
+              </span>
+            </div>
           </div>
 
           {initialLoading ? (
@@ -588,9 +676,18 @@ export default function HomePage() {
                   ? 'Upar mic daba kar boliye, jaise: "Maine 12 din kaam kiya, 800 roz ke hisaab se"'
                   : 'Tap the mic above and speak: "I worked 12 days at 800 per day, got 4000"'}
               </p>
-              <div className="inline-flex items-center gap-1.5 text-[11px] text-[#2d6a4f] bg-[#f0fdf4] px-3 py-1.5 rounded-xl border border-[#dcfce7] font-medium">
-                <span>💡 Tip:</span>
-                <span>Supports Hindi, Hinglish, & English</span>
+              <div className="flex flex-col gap-2 items-center">
+                <button
+                  onClick={handleSeedDemoData}
+                  disabled={seeding}
+                  className="px-4 py-2 rounded-xl bg-[#1b4332] text-white text-xs font-bold hover:bg-[#2d6a4f] transition active:scale-95"
+                >
+                  {seeding ? 'Loading...' : '⚡ Seed 3 Demo Records (डेमो लोड करें)'}
+                </button>
+                <div className="inline-flex items-center gap-1.5 text-[11px] text-[#2d6a4f] bg-[#f0fdf4] px-3 py-1.5 rounded-xl border border-[#dcfce7] font-medium">
+                  <span>💡 Tip:</span>
+                  <span>Supports Hindi, English, Marathi, Tamil, Bengali</span>
+                </div>
               </div>
             </div>
           ) : (
@@ -606,7 +703,17 @@ export default function HomePage() {
   );
 }
 
-function getFollowUpText(field: string, lang: 'hi-IN' | 'en-IN'): string {
+function getFollowUpText(
+  field: string,
+  lang: string,
+  needsNegotiationClarification?: boolean
+): string {
+  if (field === 'dailyWage' && needsNegotiationClarification) {
+    return lang === 'hi-IN'
+      ? 'Bhav-taal ke baad aakhiri kitna rate taye hua tha? Final roz ka rate boliye.'
+      : 'What was the final negotiated daily rate? Please state the agreed wage.';
+  }
+
   const map: Record<string, { hi: string; en: string }> = {
     daysWorked: { hi: 'Kitne din kaam kiya?', en: 'How many days did you work?' },
     dailyWage: { hi: 'Roz ke kitne rupaye taye hue the?', en: 'What was the daily wage?' },
@@ -624,7 +731,7 @@ function getMissingFields(data: ExtractResult): string[] {
 }
 
 function isAffirmative(text: string): boolean {
-  return /^(haan|han|ha|yes|y|sahi|theek|haan ji|haanji|ठीक|सही|हाँ|हां)(?:\s|[.!?]|$)/i.test(text.trim());
+  return /^(haan|han|ha|yes|y|sahi|theek|haan ji|haanji|ठीक|सही|हाँ|हां|haan sahi hai)(?:\s|[.!?]|$)/i.test(text.trim());
 }
 
 function isNegative(text: string): boolean {
@@ -660,5 +767,6 @@ function buildReadback(data: ExtractResult): string {
   if (data.dailyWage !== null) parts.push(`roz ${data.dailyWage.toLocaleString('en-IN')} rupaye`);
   if (data.amountReceived !== null) parts.push(`${data.amountReceived.toLocaleString('en-IN')} rupaye mile`);
   if (data.outstanding !== null) parts.push(`${data.outstanding.toLocaleString('en-IN')} rupaye baaki`);
+  if (data.dueDateLabel || data.dueDate) parts.push(`Vada: ${data.dueDateLabel || data.dueDate}`);
   return parts.join(', ') + '. Sahi hai?';
 }
