@@ -13,6 +13,8 @@ const CommitmentSchema = z.object({
   dailyWage: z.number().int().positive(),
   amountReceived: z.number().int().nonnegative(),
   rawText: z.string().max(5000),
+  dueDate: z.string().nullable().optional(),
+  negotiationOffers: z.array(z.number().int().positive()).optional(),
 });
 
 export async function GET() {
@@ -44,6 +46,8 @@ export async function POST(request: Request) {
     earned,
     outstanding,
     raw_text: parsed.data.rawText,
+    due_date: parsed.data.dueDate ?? null,
+    negotiationOffers: parsed.data.negotiationOffers,
   });
 
   return NextResponse.json({ id, earned, outstanding }, { status: 201 });

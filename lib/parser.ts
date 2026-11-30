@@ -1,12 +1,10 @@
 /**
  * BolProof – Hinglish / Hindi / English rule-based parser.
  *
- * Extracts: counterparty, daysWorked, dailyWage, amountReceived
- * from informal spoken utterances like:
- *   "Maine 12 din kaam kiya, 800 rupaye roz ke hisaab se,
- *    par sirf 5 din ka paisa mila."
+ * Extracts: counterparty, daysWorked, dailyWage, amountReceived, due_date, negotiationOffers
+ * from informal spoken utterances.
  *
- * Does NOT invent values. Returns missingFields[] for absent slots.
+ * All rate, calculation, and date math are executed in deterministic code.
  */
 
 export interface ExtractedData {
@@ -14,8 +12,12 @@ export interface ExtractedData {
   daysWorked: number | null;
   dailyWage: number | null;
   amountReceived: number | null;
+  dueDate: string | null; // ISO YYYY-MM-DD
+  dueDateLabel: string | null; // e.g. "Kal (2026-12-01)"
+  negotiationOffers: number[]; // e.g. [900, 800, 850]
   missingFields: string[];
   confidence: 'high' | 'medium' | 'low';
+  needsNegotiationClarification?: boolean;
 }
 
 // --------------------------------------------------------------------------
@@ -70,9 +72,6 @@ const MULTIPLIER_WORDS: Record<string, number> = {
   lakh: 100000, लाख: 100000,
 };
 
-/**
- * Parse a token sequence to a number, e.g. "barah sau pachaas" → 1250
- */
 function wordsToNumber(tokens: string[]): number | null {
   let total = 0;
   let current = 0;
@@ -100,16 +99,13 @@ function wordsToNumber(tokens: string[]): number | null {
   return total > 0 ? total : null;
 }
 
-/** Extract the first integer (digit or word-based) from a string */
 function extractFirstNumber(text: string): number | null {
   if (!text) return null;
-  // 1. Try numeric digits (possibly with commas)
   const digitMatch = text.match(/(\d[\d,]*)/);
   if (digitMatch) {
     const n = parseInt(digitMatch[1].replace(/,/g, ''), 10);
     if (!isNaN(n) && n > 0) return n;
   }
-  // 2. Try word numbers
   const tokens = text.split(/[\s\-]+/);
   return wordsToNumber(tokens);
 }
@@ -118,38 +114,16 @@ export function parseSpokenNumber(text: string): number | null {
   return extractFirstNumber(text);
 }
 
-/** Extract ALL numbers from a string as integers */
-function extractAllNumbers(text: string): number[] {
-  const matches = text.match(/\d[\d,]*/g) ?? [];
-  return matches.map(m => parseInt(m.replace(/,/g, ''), 10)).filter(n => !isNaN(n) && n > 0);
-}
-
-// --------------------------------------------------------------------------
-// Currency & unit keywords (regex fragments)
-// --------------------------------------------------------------------------
-
 const RUP = String.raw`(?:rupay[ae]?|rupee|rupees|rs\.?|₹|रुपये?|रू\.?)`;
 const DAY_KW = String.raw`(?:din|day|दिन)`;
 const DAILY_KW = String.raw`(?:roz|daily|per\s*day|प्रति\s*दिन|रोज)`;
 const WORK_KW = String.raw`(?:kaam|work|kam|काम|काम\s*किया)`;
 
-// --------------------------------------------------------------------------
-// Extraction helpers (applied in order on NORMALIZED text)
-// --------------------------------------------------------------------------
-
-/**
- * Extract days worked using multiple strategies.
- * Returns null if not found.
- */
 function extractDaysWorked(text: string): number | null {
   const patterns: RegExp[] = [
-    // "12 din kaam kiya"
     new RegExp(String.raw`(\S+(?:\s+\S+){0,3})\s+${DAY_KW}\s+${WORK_KW}`, 'i'),
-    // "worked 12 days"
     /worked\s+(\S+(?:\s+\S+){0,2})\s+days?/i,
-    // "maine 12 din" / "maine barah din"
     /maine\s+(\S+(?:\s+\S+){0,3})\s+din/i,
-    // "12 din" standalone
     new RegExp(String.raw`(\S+(?:\s+\S+){0,2})\s+${DAY_KW}\b`, 'i'),
   ];
 
@@ -157,31 +131,108 @@ function extractDaysWorked(text: string): number | null {
     const m = text.match(p);
     if (m && m[1]) {
       const n = extractFirstNumber(m[1]);
-      if (n !== null && n < 400) return n; // sanity: days < 400
+      if (n !== null && n < 400) return n;
     }
   }
   return null;
 }
 
-/**
- * Extract daily wage. We want the number that appears with roz/daily/per day
- * indicator, NOT the total amount received.
- */
-function extractDailyWage(text: string): number | null {
+// --------------------------------------------------------------------------
+// Item 2: Negotiation Offer Ladder Parser
+// e.g. "900 maanga, 800 bola, phir 850 pe maane"
+// --------------------------------------------------------------------------
+
+export interface NegotiationResult {
+  offers: number[];
+  agreedRate: number | null;
+  needsClarification: boolean;
+}
+
+export function parseNegotiationOffers(text: string): NegotiationResult {
+  const low = text.toLowerCase();
+  const negotiationIndicators = [
+    'maanga', 'manga', 'maange', 'mange',
+    'bola', 'bole', 'bolaa',
+    'maane', 'maana', 'tay hua', 'taye hua', 'final hua', 'pe maane',
+    'offered', 'settled at', 'agreed at', 'counter',
+  ];
+
+  const hasNegotiationWord = negotiationIndicators.some((word) => low.includes(word));
+  if (!hasNegotiationWord) {
+    return { offers: [], agreedRate: null, needsClarification: false };
+  }
+
+  // Extract step sequences like:
+  // "900 maanga, 800 bola, phir 850 pe maane"
+  const offers: number[] = [];
+  const regex = /(\d[\d,]*)\s*(?:rupay[ae]?|rs\.?|₹)?\s*(maanga|manga|bola|bole|maane|maana|pe maane|par maane|final|tay|taye)/gi;
+  let match;
+  while ((match = regex.exec(low)) !== null) {
+    const val = parseInt(match[1].replace(/,/g, ''), 10);
+    if (!isNaN(val) && val > 0 && !offers.includes(val)) {
+      offers.push(val);
+    }
+  }
+
+  if (offers.length === 0) {
+    // Try matching numbers separated by punctuation or connectors
+    const numRegex = /(\d{2,5})\s*(?:maanga|manga|bola|bole|maane|taye|tay)/gi;
+    let m2;
+    while ((m2 = numRegex.exec(low)) !== null) {
+      const val = parseInt(m2[1], 10);
+      if (!offers.includes(val)) offers.push(val);
+    }
+  }
+
+  if (offers.length >= 2) {
+    // Check if there is an explicit final agreed rate
+    // e.g., "850 pe maane", "850 par maane", "final 850", "850 tay hua"
+    const finalMatch = low.match(/(\d[\d,]*)\s*(?:pe\s+maane|par\s+maane|me\s+maane|mein\s+maane|tay\s+hua|taye\s+hua|final\s+hua|final)/i)
+      || low.match(/(?:pe\s+maane|final\s+hua|tay\s+hua)\s+(\d[\d,]*)/i);
+
+    if (finalMatch && finalMatch[1]) {
+      const agreed = parseInt(finalMatch[1].replace(/,/g, ''), 10);
+      return { offers, agreedRate: agreed, needsClarification: false };
+    }
+
+    // Default agreed rate is the last offer in sequence if clearly stated
+    const agreed = offers[offers.length - 1];
+    return { offers, agreedRate: agreed, needsClarification: false };
+  }
+
+  // If offers were mentioned ambiguously without an agreed final rate
+  if (offers.length === 1 && (low.includes('maanga') || low.includes('bola')) && !low.includes('maane')) {
+    return { offers, agreedRate: null, needsClarification: true };
+  }
+
+  return { offers, agreedRate: null, needsClarification: false };
+}
+
+function extractDailyWage(text: string): { rate: number | null; offers: number[]; needsClarification: boolean } {
+  const negotiation = parseNegotiationOffers(text);
+  if (negotiation.offers.length > 1 && negotiation.agreedRate !== null) {
+    return {
+      rate: negotiation.agreedRate,
+      offers: negotiation.offers,
+      needsClarification: false,
+    };
+  }
+
+  if (negotiation.needsClarification) {
+    return {
+      rate: null,
+      offers: negotiation.offers,
+      needsClarification: true,
+    };
+  }
+
   const patterns: RegExp[] = [
-    // "800 rupaye roz ke hisaab se"
     new RegExp(String.raw`(\d[\d,]*)\s*${RUP}\s*${DAILY_KW}`, 'i'),
-    // "roz ke hisaab se 800 rupaye"
     new RegExp(String.raw`${DAILY_KW}(?:\s+ke\s+hisaab\s+se)?\s+(\d[\d,]*)\s*${RUP}?`, 'i'),
-    // "800 roz" (shorthand, no rupaye word)
     /(\d[\d,]*)\s+roz\b/i,
-    // "per day 800" or "daily 800"
     /(?:per\s*day|daily)\s+(\d[\d,]*)/i,
-    // ₹800 roz
     new RegExp(String.raw`₹\s*(\d[\d,]*)\s*${DAILY_KW}`, 'i'),
-    // rs.800 roz
     /rs\.?\s*(\d[\d,]*)\s+roz/i,
-    // "at 500 per day" / "at 500 rupaye"
     /at\s+(\d[\d,]*)\s*(?:rupay[ae]?|rupees?|rs\.?|₹)?\s*(?:per\s*day|daily|roz)/i,
   ];
 
@@ -189,36 +240,25 @@ function extractDailyWage(text: string): number | null {
     const m = text.match(p);
     if (m && m[1]) {
       const n = parseInt(m[1].replace(/,/g, ''), 10);
-      if (!isNaN(n) && n > 0) return n;
+      if (!isNaN(n) && n > 0) return { rate: n, offers: [], needsClarification: false };
     }
   }
 
-  // Word-based: "pachees sau rupaye roz"
   const wordWageMatch = text.match(
     new RegExp(String.raw`(\S+(?:\s+\S+){1,3})\s+${RUP}\s+${DAILY_KW}`, 'i')
   );
   if (wordWageMatch) {
     const n = wordsToNumber(wordWageMatch[1].split(/\s+/));
-    if (n !== null) return n;
+    if (n !== null) return { rate: n, offers: [], needsClarification: false };
   }
 
-  return null;
+  return { rate: null, offers: [], needsClarification: false };
 }
 
-/**
- * Extract amount received. Looks for "mila", "diya", "diye", "received",
- * "paaya", or "sirf N din ka paisa mila" (days × rate computed later).
- * Returns { amount: number } or { days: number } (sentinel for days-based).
- */
-function extractAmountReceived(
-  text: string,
-  dailyWage: number | null
-): number | null {
-  // "paisa nahi mila"
+function extractAmountReceived(text: string, dailyWage: number | null): number | null {
   if (/paisa\s+(?:nahin|nahi|nhi|nhin)\s+mila/.test(text)) return 0;
   if (/(?:kuch\s+)?nahi\s+(?:mila|diya|diye)/.test(text)) return 0;
 
-  // "sirf N din ka paisa mila" → N × rate
   const dinKaPaisa = text.match(
     /(?:sirf|only|bas)?\s*(\S+(?:\s+\S+){0,2})\s+din\s+ka\s+paisa\s+(?:mila|diya|diye)/i
   );
@@ -226,25 +266,19 @@ function extractAmountReceived(
     const days = extractFirstNumber(dinKaPaisa[1]);
     if (days !== null) {
       if (dailyWage !== null) return days * dailyWage;
-      return -(days); // sentinel
+      return -days;
     }
   }
 
-  // "N rupaye mila/diya/diye/received"
   const milaPats: RegExp[] = [
-    // "N rupaye mila"
     new RegExp(String.raw`(\d[\d,]*)\s*${RUP}\s+(?:mila|diya|diye|mili|mile|मिला|मिले|मिली)`, 'i'),
-    // "N mila" (no rupaye needed – most common shorthand), \b removed for Devanagari compat
     /(\d[\d,]*)\s+(?:mila|diya|diye|mili|mile|मिला|मिले|मिली)/i,
     new RegExp(String.raw`(?:mila|diya|diye|mili|mile|मिला|मिले|मिली)\s+(\d[\d,]*)`, 'i'),
     /received\s+(\d[\d,]*)/i,
     /paaya\s+(\d[\d,]*)/i,
     /got\s+(\d[\d,]*)/i,
-    // "rs.1200 mila"
     /rs\.?\s*(\d[\d,]*)\s+(?:mila|diya|diye)/i,
-    // "₹5000 mila"
     /₹\s*(\d[\d,]*)\s+(?:mila|diya|diye|मिला)/i,
-    // "advance mila N" / "advance N mila"
     /advance\s+(?:mila\s+)?(\d[\d,]*)/i,
     /(\d[\d,]*)\s+advance\s+(?:mila|diya)?/i,
   ];
@@ -257,7 +291,6 @@ function extractAmountReceived(
     }
   }
 
-  // Word-based "teen hazaar mila"
   const wordMila = text.match(
     new RegExp(
       String.raw`(\S+(?:\s+\S+){1,3})\s+(?:${RUP}\s+)?(?:mila|diya|diye|mili|mile)`,
@@ -273,8 +306,66 @@ function extractAmountReceived(
 }
 
 // --------------------------------------------------------------------------
-// Counterparty extraction
+// Item 6: Due Date Parser (Deterministic Date Math)
+// Parses "kal", "parso", weekday names, "agle hafte", etc.
 // --------------------------------------------------------------------------
+
+export function parseDueDate(text: string, baseDate: Date = new Date()): { iso: string; label: string } | null {
+  const low = text.toLowerCase();
+
+  // Helper to format ISO YYYY-MM-DD
+  const formatIso = (d: Date) => d.toISOString().split('T')[0];
+
+  // 1. Kal (tomorrow)
+  if (/\b(?:kal|tomorrow|कल)\b/i.test(low) && !/kal\s+kaam/i.test(low)) {
+    const target = new Date(baseDate);
+    target.setDate(target.getDate() + 1);
+    const iso = formatIso(target);
+    return { iso, label: `Kal (${iso})` };
+  }
+
+  // 2. Parso (day after tomorrow)
+  if (/\b(?:parso|parson|day after tomorrow|परसों)\b/i.test(low)) {
+    const target = new Date(baseDate);
+    target.setDate(target.getDate() + 2);
+    const iso = formatIso(target);
+    return { iso, label: `Parso (${iso})` };
+  }
+
+  // 3. Agle hafte (next week -> +7 days)
+  if (/\b(?:agle\s+hafte|next\s+week|अगले\s+हफ्ते)\b/i.test(low)) {
+    const target = new Date(baseDate);
+    target.setDate(target.getDate() + 7);
+    const iso = formatIso(target);
+    return { iso, label: `Agle hafte (${iso})` };
+  }
+
+  // 4. Weekdays: somwar, mangalwar, budhwar, guruwar/brihaspatiwar, shukrawar, shaniwar, raviwar / itwar
+  const daysMap: Record<string, number> = {
+    somwar: 1, monday: 1, सोमवार: 1,
+    mangalwar: 2, mangal: 2, tuesday: 2, मंगलवार: 2,
+    budhwar: 3, budh: 3, wednesday: 3, बुधवार: 3,
+    guruwar: 4, brihaspatiwar: 4, thursday: 4, गुरुवार: 4, बृहस्पतिवार: 4,
+    shukrawar: 5, shukra: 5, friday: 5, शुक्रवार: 5,
+    shaniwar: 6, shani: 6, saturday: 6, शनिवार: 6,
+    raviwar: 0, itwar: 0, sunday: 0, रविवार: 0, इतवार: 0,
+  };
+
+  for (const [dayName, dayIndex] of Object.entries(daysMap)) {
+    const regex = new RegExp(String.raw`\b(?:ko|aane\s+wale|agle)?\s*${dayName}\b`, 'i');
+    if (regex.test(low)) {
+      const currentDay = baseDate.getDay();
+      let diff = dayIndex - currentDay;
+      if (diff <= 0) diff += 7; // Next occurrence
+      const target = new Date(baseDate);
+      target.setDate(target.getDate() + diff);
+      const iso = formatIso(target);
+      return { iso, label: `${dayName} (${iso})` };
+    }
+  }
+
+  return null;
+}
 
 const STOP_NAMES = new Set([
   'maine', 'mera', 'meri', 'mere', 'hamara', 'hamari', 'hamare',
@@ -295,17 +386,11 @@ function isLikelyName(word: string): boolean {
 
 function extractCounterparty(text: string): string | null {
   const patterns: Array<{ re: RegExp; nameGroup: number }> = [
-    // "Raju Seth ke yahan kaam" – capture both words before 'ke', return first
     { re: /(\w+)\s+(?:seth|malik|thekedar|contractor|saab|sahab|boss)\s+ke\s+(?:paas|yahan|saath)/i, nameGroup: 1 },
-    // "X ke paas kaam kiya" / "X ke yahan" (allowing words in between)
     { re: /(\w+)\s+ke\s+(?:paas|yahan|saath)(?:\s+\S+){0,3}\s+kaam/i, nameGroup: 1 },
-    // "X ke liye kaam kiya"
     { re: /(\w+)\s+ke\s+liye\s+kaam/i, nameGroup: 1 },
-    // "X ne kaam diya"
     { re: /(\w+)\s+ne\s+kaam/i, nameGroup: 1 },
-    // "X Seth/malik" – standalone title usage, return the word before it
     { re: /(\w+)\s+(?:seth|malik|thekedar|contractor|saab|sahab|boss)/i, nameGroup: 1 },
-    // payment: "X ne N diye" – X is counterparty
     { re: /(\w+)\s+ne\s+(?:aaj\s+)?\d[\d,]*\s+(?:rupay[ae]?|diye|diya)/i, nameGroup: 1 },
   ];
 
@@ -318,21 +403,20 @@ function extractCounterparty(text: string): string | null {
   return null;
 }
 
-// --------------------------------------------------------------------------
-// Main parser
-// --------------------------------------------------------------------------
-
 export function parseHinglish(text: string): ExtractedData {
   const result: ExtractedData = {
     counterparty: null,
     daysWorked: null,
     dailyWage: null,
     amountReceived: null,
+    dueDate: null,
+    dueDateLabel: null,
+    negotiationOffers: [],
     missingFields: [],
     confidence: 'low',
+    needsNegotiationClarification: false,
   };
 
-  // Normalize (lowercase, collapse spaces, remove commas/full stops)
   const normalized = text
     .replace(/[,।]/g, ' ')
     .replace(/\./g, ' ')
@@ -341,35 +425,43 @@ export function parseHinglish(text: string): ExtractedData {
 
   const low = normalized.toLowerCase();
 
-  // ---- Days worked --------------------------------------------------------
+  // Days worked
   result.daysWorked = extractDaysWorked(low);
 
-  // ---- Daily wage ---------------------------------------------------------
-  result.dailyWage = extractDailyWage(low);
+  // Daily wage & negotiation offers
+  const wageData = extractDailyWage(low);
+  result.dailyWage = wageData.rate;
+  result.negotiationOffers = wageData.offers;
+  result.needsNegotiationClarification = wageData.needsClarification;
 
-  // ---- Amount received ----------------------------------------------------
+  // Amount received
   const rawReceived = extractAmountReceived(low, result.dailyWage);
   if (rawReceived !== null) {
     if (rawReceived < 0 && result.dailyWage !== null) {
-      // sentinel: days × wage
       result.amountReceived = Math.abs(rawReceived) * result.dailyWage;
     } else if (rawReceived < 0) {
-      result.amountReceived = rawReceived; // keep sentinel; will be resolved after UI correction
+      result.amountReceived = rawReceived;
     } else {
       result.amountReceived = rawReceived;
     }
   }
 
-  // ---- Counterparty -------------------------------------------------------
-  result.counterparty = extractCounterparty(normalized); // use original case
+  // Counterparty
+  result.counterparty = extractCounterparty(normalized);
 
-  // ---- Missing fields ------------------------------------------------------
+  // Due date
+  const due = parseDueDate(text);
+  if (due) {
+    result.dueDate = due.iso;
+    result.dueDateLabel = due.label;
+  }
+
+  // Missing fields
   if (result.daysWorked === null) result.missingFields.push('daysWorked');
   if (result.dailyWage === null) result.missingFields.push('dailyWage');
   if (result.amountReceived === null) result.missingFields.push('amountReceived');
   if (result.counterparty === null) result.missingFields.push('counterparty');
 
-  // ---- Confidence ----------------------------------------------------------
   const filled = 4 - result.missingFields.length;
   result.confidence = filled === 4 ? 'high' : filled >= 2 ? 'medium' : 'low';
 
@@ -377,7 +469,7 @@ export function parseHinglish(text: string): ExtractedData {
 }
 
 // --------------------------------------------------------------------------
-// Is this a balance query?
+// Balance Queries & Voice Queries
 // --------------------------------------------------------------------------
 
 const BALANCE_QUERY_PATTERNS = [
@@ -394,24 +486,40 @@ export function isBalanceQuery(text: string): boolean {
   return BALANCE_QUERY_PATTERNS.some((p) => p.test(low));
 }
 
-// --------------------------------------------------------------------------
-// Is this a payment announcement?
-// --------------------------------------------------------------------------
+// Item 6: Due date query ("Kal kaun paisa dene wala hai?")
+export function isDueDateQuery(text: string): boolean {
+  const low = text.toLowerCase();
+  return (
+    /kal\s+(?:kaun|kon|kisko)\s+paisa\s+(?:dene|dega)/i.test(low) ||
+    /kal\s+(?:kisse|kis-se)\s+paisa\s+(?:milna|lena)/i.test(low) ||
+    /who\s+(?:is\s+paying|owes)\s+tomorrow/i.test(low) ||
+    /kal\s+kaun\s+paisa\s+dene\s+wala\s+hai/i.test(low)
+  );
+}
+
+// Item 7: Spoken summary query ("Is hafte ka hisaab sunao")
+export function isWeeklySummaryQuery(text: string): boolean {
+  const low = text.toLowerCase();
+  return (
+    /(?:is|iss)\s+hafte\s+ka\s+hisaab\s+(?:sunao|batao|dikhao)/i.test(low) ||
+    /hafte\s+ka\s+hisaab/i.test(low) ||
+    /weekly\s+summary/i.test(low) ||
+    /poore\s+hafte\s+ka\s+hisaab/i.test(low) ||
+    /hisaab\s+sunao/i.test(low)
+  );
+}
+
 export interface PaymentAnnouncement {
   payer: string;
   amount: number;
 }
 
 const PAYMENT_PATTERNS = [
-  // "X ne aaj 2000 rupaye diye"
   /(\w+)\s+ne\s+(?:aaj\s+)?(\d[\d,]*)\s*(?:rupay[ae]?|rs\.?|₹)?\s*(?:diye|diya|de\s+diye)/i,
-  // "X paid N"
   /(\w+)\s+paid\s+(\d[\d,]*)/i,
 ];
 
-export function parsePaymentAnnouncement(
-  text: string
-): PaymentAnnouncement | null {
+export function parsePaymentAnnouncement(text: string): PaymentAnnouncement | null {
   for (const pattern of PAYMENT_PATTERNS) {
     const m = text.match(pattern);
     if (m && m[1] && m[2]) {
@@ -424,9 +532,6 @@ export function parsePaymentAnnouncement(
   return null;
 }
 
-// --------------------------------------------------------------------------
-// Math (backend only)
-// --------------------------------------------------------------------------
 export function computeWages(
   daysWorked: number,
   dailyWage: number,
